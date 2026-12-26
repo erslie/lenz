@@ -61,7 +61,7 @@ pub const Transport = struct {
         const lo = t.r32(DEVICE_FEATURE).*;
         t.r32(DEVICE_FEATURE_SELECT).* = 1;
         const hi = t.r32(DEVICE_FEATURE).*;
-        return @as(u32, hi) << 32 | lo;
+        return @as(u64, hi) << 32 | lo;
     }
     pub fn setDriverFeatures(t: *const Transport, f: u64) void {
         t.r32(DRIVER_FEATURE_SELECT).* = 0;
@@ -81,7 +81,7 @@ pub const Transport = struct {
 
 // Walk the PCI capability list to find the 4 virtio windows
 pub fn findTransport(d: *const pci.Device) ?Transport {
-    var t: Transport = .{ .common = 0, .notify = 0, .notify_mul = 0, .isr = 0, .deviec = 0 };
+    var t: Transport = .{ .common = 0, .notify = 0, .notify_mul = 0, .isr = 0, .device = 0 };
     var found: u8 = 0;
     var p: u12 = d.firstCap();
     while (p != 0) : (p = d.read8(p + 1) & 0xfc) {

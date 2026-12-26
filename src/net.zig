@@ -29,7 +29,7 @@ pub fn init(a: std.mem.Allocator) !void {
     t.setStatus(virtio.S_ACKNOWLEDGE);
     t.setStatus(virtio.S_ACKNOWLEDGE | virtio.S_DRIVER);
 
-    const f = t.setDriverFeatures();
+    const f = t.deviceFeatures();
     if (f & virtio.F_VERSION_1 == 0) return error.NoVersion1;
     t.setDriverFeatures(virtio.F_VERSION_1 | (f & NET_F_MAC));
     t.setStatus(virtio.S_ACKNOWLEDGE | virtio.S_DRIVER | virtio.S_FEATURES_OK);
@@ -54,6 +54,10 @@ pub fn send(frame: []const u8) void {
     const b = &txq.bufs[i];
     @memset(b[0..HDR], 0);
     @memcpy(b[HDR..][0..frame.len], frame);
+    txq.put(i, @intCast(HDR + frame.len), false);
+    txq.kick();
+    tx_count += 1;
+    if (dump_packets) hexdump("tx", frame);
 }
 
 pub fn poll() void {
@@ -149,6 +153,140 @@ fn arpSend(op: u16, dst_mac: [6]u8, target_mac: [6]u8, target_ip: [4]u8) void {
 fn arpIn(p: []const u8) void {
     if (p.len < 28 or rd16(p[2..4]) != ETH_IPV4) return;
     const op = rd16(p[6..8]);
-    const sha = p[8..14].*;
-    const
+    const sha = p[8..14].*; //sender mac
+    const spa = p[14..18].*; //sender ip
+    arpLearn(spa, sha);
+    if (op == 1 and std.mem.eql(u8, p[24..28], &my_ip)) arpSend(2, sha, sha, spa);
+}
+
+pub fn resolve(ip: [4]u8) ?[6]u8 {
+    if (arpLookup(ip)) |m| return m;
+    arpSend(1, broadcast, @splat(0), ip);
+    var n: usize = 0;
+    while (n < 100) : (n += 1) {
+        poll();
+        if (arpLookup(ip)) |m| return m;
+        sched.sleepMs(10);
+    }
+    return null;
+}
+
+const PROTO_ICMP: u8 = 1;
+
+fn checksum(b: []const u8) u16 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < b.len) : (i += 2) sum += rd16(b[i..]);
+    if (i < b.len) sum += @as(u32, b[i]) << 8;
+    while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
+    return ~@as(u16, @truncate(sum));
+}
+
+var ip_id: u16 = 1;
+
+fn ipSend(dst_mac: [6]u8, dst: [4]u8, proto: u8, payload: []const u8) void {
+    var f: [14 + 20 + 128]u8 = undefined;
+    if (payload.len > 128) return;
+    ethHeader(&f, dst_mac, ETH_IPV4);
+    const h = f[14..34];
+    h[0] = 0x45;
+    h[1] = 0;
+    wr16(h[2..4], @intCast(20 + payload.len));
+    wr16(h[4..6], ip_id);
+    ip_id +%= 1;
+    wr16(h[6..8], 0x4000);
+    h[8] = 64;
+    h[9] = proto;
+    wr16(h[10..12], 0);
+    @memcpy(h[12..16], &my_ip);
+    @memcpy(h[16..20], &dst);
+    wr16(h[10..12], checksum(h));
+    @memcpy(f[34..][0..payload.len], payload);
+    send(f[0 .. 34 + payload.len]);
+}
+
+var ping_seq: u16 = 0;
+var ping_reply_tick: ?u64 = null;
+var ping_ttl: u8 = 0;
+const PING_ID: u16 = 0x4c5a;
+
+fn ipIn(p: []const u8) void {
+    if (p.len < 20 or p[0] >> 4 != 4) return;
+    const ihl: usize = @as(usize, p[0] & 0xf) * 4;
+    const total = rd16(p[2..4]);
+    if (total > p.len or ihl > total) return;
+    if (!std.mem.eql(u8, p[16..20], &my_ip)) return;
+    if (p[9] == PROTO_ICMP) icmpIn(p[ihl..total], p[8]);
+}
+
+fn icmpIn(m: []const u8, ttl: u8) void {
+    if (m.len < 8) return;
+    if (m[0] == 0 and rd16(m[4..6]) == PING_ID and rd16(m[6..8]) == ping_seq) {
+        ping_reply_tick = cpu.ticks();
+        ping_ttl = ttl;
+    }
+}
+
+pub fn ping(dst: [4]u8, seq: u16) !u64 {
+    const dst_mac = resolve(dst) orelse return error.ArpTimeout;
+    var m: [8 + 24]u8 = undefined;
+    m[0] = 8; //Type 8 = echo request
+    m[1] = 0;
+    wr16(m[2..4], 0);
+    wr16(m[4..6], PING_ID);
+    wr16(m[6..8], seq);
+    @memcpy(m[8..], "lenz: naka ga mieru OS!!"); // Contents can be anything (24 bytes)
+    wr16(m[2..4], checksum(&m));
+    ping_seq = seq;
+    ping_reply_tick = null;
+    const t0 = cpu.ticks();
+    ipSend(dst_mac, dst, PROTO_ICMP, &m);
+    const deadline = t0 + cpu.read("cntfrq_el0");
+    while (cpu.ticks() < deadline) {
+        poll();
+        if (ping_reply_tick) |t1| return cpu.ticksToNs(t1 - t0) / 1000;
+        sched.yield();
+    }
+    return error.NoReply;
+}
+
+pub fn lastTtl() u8 {
+    return ping_ttl;
+}
+
+pub fn parseIp(s: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, s, '.');
+    for (&out) |*b| b.* = std.fmt.parseInt(u8, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    return out;
+}
+
+pub fn dump(w: *std.Io.Writer) void {
+    w.print(" MAC {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} IP {d}.{d}.{d}.{d} rx {d} tx {d}\n", .{
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        my_ip[0],
+        my_ip[1],
+        my_ip[2],
+        my_ip[3],
+        rx_count,
+        tx_count,
+    }) catch {};
+    for (arp_table[0..arp_count]) |e|
+        w.print(" ARP {d}.{d}.{d}.{d} -> {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\n", .{ e.ip[0], e.ip[1], e.ip[2], e.ip[3], e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4], e.mac[5] }) catch {};
+}
+
+fn hexdump(what: []const u8, f: []const u8) void {
+    uart.print(" [{s} {d} bytes]\n", .{ what, f.len });
+    var i: usize = 0;
+    while (i < @min(f.len, 64)) : (i += 16) {
+        uart.print("    {x:0>4}: ", .{i});
+        for (f[i..@min(i + 16, f.len)]) |b| uart.print("{x:0>2} ", .{b});
+        uart.write("\n");
+    }
 }

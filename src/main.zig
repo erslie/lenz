@@ -16,6 +16,7 @@ const debug = @import("arch/debug.zig");
 const pci = @import("pci.zig");
 const display = @import("display.zig");
 const screen = @import("screen.zig");
+const net = @import("net.zig");
 
 pub export var demo_counter: u64 = 0;
 
@@ -64,6 +65,11 @@ export fn kmain(dtb: usize) noreturn {
     _ = sched.spawn("monitor", monitorTask, 0, 32 * 1024) catch unreachable;
     if (board.pci != null and display.init()) {
         _ = sched.spawn("screen", screen.task, 0, 16 * 1024) catch unreachable;
+    }
+    if (board.pci != null) {
+        if (net.init(kheap.allocator())) {
+            _ = sched.spawn("net", net.task, 0, 16 * 1024) catch unreachable;
+        } else |e| std.log.warn("cannot use the network: {s}", .{@errorName(e)});
     }
 
     while (true) sched.sleepMs(60_000);

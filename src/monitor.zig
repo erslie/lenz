@@ -12,6 +12,7 @@ const kheap = @import("kheap.zig");
 const sched = @import("sched.zig");
 const debug = @import("arch/debug.zig");
 const pci = @import("pci.zig");
+const net = @import("net.zig");
 
 // rx buffer
 var rx: [256]u8 = undefined;
@@ -74,6 +75,10 @@ const commands = [_]Command{
     .{ .name = "sym", .help = "sym <address|function> address <-> function", .run = cmdSym },
     .{ .name = "trace", .help = "trace [count] record of recent events", .run = cmdTrace },
     .{ .name = "lspci", .help = "list of PCI devices and assigned BARs", .run = cmdLspci },
+    .{ .name = "net", .help = "network state and ARP table", .run = cmdNet },
+    .{ .name = "arp", .help = "arp <IP> look up a MAC address", .run = cmdArp },
+    .{ .name = "ping", .help = "ping <IP> send an ICMP echo request 3 times", .run = cmdPing },
+    .{ .name = "pkt", .help = "toggle hex display of send and received frames", .run = cmdPkt },
     .{ .name = "irq", .help = "interrupt counts", .run = cmdIrq },
     .{ .name = "heap", .help = "heap usage and allocated blocks (who allocated them)", .run = cmdHeap },
     .{ .name = "tasks", .help = "list of tasks (state, switches, max stack used)", .run = cmdTasks },
@@ -166,6 +171,34 @@ fn cmdTrace(args: *std.mem.TokenIterator(u8, .scalar)) void {
 fn cmdLspci(_: *std.mem.TokenIterator(u8, .scalar)) void {
     if (board.pci == null) return uart.write("this board does not handle PCI\n");
     pci.dump(&uart.writer);
+}
+
+fn cmdNet(_: *std.mem.TokenIterator(u8, .scalar)) void {
+    if (!net.ready) return uart.write("network not available\n");
+    net.dump(&uart.writer);
+}
+
+fn cmdArp(args: *std.mem.TokenIterator(u8, .scalar)) void {
+    const ip = net.parseIp(args.next() orelse "") orelse return uart.write("usage: arp <IP>\n");
+    if (!net.ready) return uart.write("network not available\n");
+    if (net.resolve(ip)) |m| {
+        uart.print("    {d}.{d}.{d}.{d} -> {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\n", .{ ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5] });
+    } else uart.write(" no answer\n");
+}
+
+fn cmdPing(args: *std.mem.TokenIterator(u8, .scalar)) void {
+    const ip = net.parseIp(args.next() orelse "") orelse return uart.write("usage: ping <IP>\n");
+    if (!net.ready) return uart.write("network not available\n");
+    for (1..4) |seq| {
+        if (net.ping(ip, @intCast(seq))) |us| {
+            uart.print("    replay from {d}.{d}.{d}.{d}: seq={d} ttl={d}.{d:0>3}ms\n", .{ ip[0], ip[1], ip[2], ip[3], seq, net.lastTtl(), us % 1000 });
+        } else |e| uart.print("     seq={d}: {s}\n", .{ seq, @errorName(e) });
+    }
+}
+
+fn cmdPkt(_: *std.mem.TokenIterator(u8, .scalar)) void {
+    net.dump_packets = !net.dump_packets;
+    uart.print("  frame trace: {s}\n", .{if (net.dump_packets) "on" else "off"});
 }
 
 fn cmdIrq(_: *std.mem.TokenIterator(u8, .scalar)) void {
