@@ -191,7 +191,7 @@ fn cmdPing(args: *std.mem.TokenIterator(u8, .scalar)) void {
     if (!net.ready) return uart.write("network not available\n");
     for (1..4) |seq| {
         if (net.ping(ip, @intCast(seq))) |us| {
-            uart.print("    replay from {d}.{d}.{d}.{d}: seq={d} ttl={d}, {d:0>3}ms\n", .{ ip[0], ip[1], ip[2], ip[3], seq, net.lastTtl(), us % 1000 });
+            uart.print("    replay from {d}.{d}.{d}.{d}: seq={d} ttl={d} time={d}.{d:0>3}ms\n", .{ ip[0], ip[1], ip[2], ip[3], seq, net.lastTtl(), us / 1000, us % 1000 });
         } else |e| uart.print("     seq={d}: {s}\n", .{ seq, @errorName(e) });
     }
 }
